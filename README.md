@@ -63,6 +63,64 @@ AkamaiProvider supports A, AAAA, CAA, CNAME, DS, HTTPS, LOC, MX, NAPTR, NS, PTR,
 
 AkamaiProvider does not support dynamic records.
 
+#### DNSSEC
+
+The provider can turn DNSSEC signing on and off with octoDNS's zone-level
+`dnssec` configuration, using Edge DNS Sign and Serve. This depends on DNSSEC
+support in octoDNS core that hasn't been released yet.
+
+```yaml
+providers:
+  edgedns:
+    class: octodns_edgedns.AkamaiProvider
+    # ...
+    # Optional, the Sign and Serve algorithm used when signing is turned on:
+    # RSA_SHA1, RSA_SHA256, RSA_SHA512, ECDSA_P256_SHA256 (default), or
+    # ECDSA_P384_SHA384
+    dnssec_algorithm: ECDSA_P256_SHA256
+
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - edgedns
+    dnssec:
+      enabled: true
+```
+
+Enabling sets the zone's `signAndServe` property, and a zone that doesn't
+exist yet is created with it set. Akamai then generates the keys. After
+enabling, the DS records for the parent are logged, or a message that the keys
+aren't available yet. Add the DS at the parent once Akamai's nameservers are
+the only ones in the zone's delegation. octoDNS's `dnssec_keys(zone)` method
+returns the keys and their DS records at any time.
+
+Akamai only reports the zone's key signing key (KSK). The current KSK is
+reported as `active`. During a KSK rotation, the new KSK that's waiting for its
+DS at the parent is reported as `published`, and its DS isn't logged.
+Akamai's own DS records are passed along, and octoDNS checks them against the
+ones it computes.
+
+The provider tells octoDNS that the parent has a DS when Akamai finds a
+parent DS that matches the zone's keys, or when Akamai reports a parent DS for
+an old or wrong key. octoDNS refuses to stop signing in that case.
+
+> [!WARNING]
+> Disabling signing makes Akamai discard the zone's keys. Enabling it again
+> generates new keys, so the DS records at the parent have to be replaced.
+> Akamai may also refuse to disable signing while a DS for the zone is still
+> published at the parent.
+
+Limitations:
+
+- `ALIAS` zones serve their target zone's content and can't be signed. A plan
+  for an `ALIAS` zone with `dnssec` configured fails; configure DNSSEC on the
+  target zone instead.
+- `dnssec_algorithm` only applies when signing is turned on. octoDNS doesn't
+  change the algorithm of a zone that's already signed.
+- Multi-provider DNSSEC isn't supported.
+
 ### Development
 
 See the [/script/](/script/) directory for some tools to help with the development process. They generally follow the [Script to rule them all](https://github.com/github/scripts-to-rule-them-all) pattern. Most useful is `./script/bootstrap` which will create a venv and install both the runtime and development related requirements. It will also hook up a pre-commit hook that covers most of what's run by CI.

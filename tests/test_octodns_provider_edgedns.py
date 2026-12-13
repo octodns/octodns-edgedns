@@ -2,14 +2,18 @@
 #
 #
 
+from json import loads
 from os.path import dirname, join
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import patch
 
 from requests import HTTPError
 from requests_mock import ANY
 from requests_mock import mock as requests_mock
 
+from octodns.provider import ProviderException
+from octodns.provider.base import BaseProvider
+from octodns.provider.plan import Plan
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record
 from octodns.zone import Zone
@@ -222,3 +226,735 @@ class TestEdgeDnsProvider(TestCase):
                 plan = provider.plan(self.expected)
                 provider._apply(plan)
                 mock_zone_submit.assert_called_once()
+
+
+# octoDNS core's DNSSEC support, unreleased at the time of writing
+CORE_SUPPORTS_DNSSEC = hasattr(BaseProvider, '_dnssec_state')
+
+BASE_URL = 'https://akam.com/config-dns/v2'
+ZONE_URL = f'{BASE_URL}/zones/unit.tests'
+STATUS_URL = f'{BASE_URL}/zones/dns-sec-status'
+MATCHING_URL = f'{ZONE_URL}/matching-ds-record-key-tags'
+
+# Real ECDSA P-256 KSKs for unit.tests. and their SHA-256 DS records,
+# computed with dnspython
+KSK_DNSKEY = (
+    '257 3 13 mVxIKmC4lgNocgkaeczvaYRPyrCG/nTNbJHyWl/WfbXR7zhesk8Wbd3Lyro/'
+    'W3POGqNOcfKE3+OjVgNdsi+r0Q=='
+)
+KSK_DS = '44357 13 2 bba9ea86427697a9114561c9e6de78d901a16a09032c1b525330cfa70f2cb806'
+NEW_KSK_DNSKEY = (
+    '257 3 13 ATmhqwCMleUE0kUk+e3XK/cF04BJMdf34PB2s5TzOY+wQZtzy4mFMH6n8klfUFoV'
+    'VHvQU0JfKx9ty94lswQ1Dg=='
+)
+NEW_KSK_DS = '63331 13 2 afb388aa329024120027e07058956cfd08a6248179d982fddd9f562a0ee1c81d'
+
+
+def _dnskey_record(rdata, owner='unit.tests.'):
+    # Akamai's presentation: the full record with the key in parentheses
+    flags, protocol, algorithm, key = rdata.split(' ')
+    return (
+        f'{owner} 7200 IN DNSKEY {flags} {protocol} {algorithm} '
+        f'({key[:40]} {key[40:]})'
+    )
+
+
+def _ds_record(rdata, owner='unit.tests.'):
+    key_tag, algorithm, digest_type, digest = rdata.split(' ')
+    return (
+        f'{owner} 86400 IN DS {key_tag} {algorithm} {digest_type} '
+        f'({digest.upper()})'
+    )
+
+
+ZONE_SIGNED = {
+    'activationState': 'ACTIVE',
+    'contractId': 'cid',
+    'comment': 'managed',
+    'lastActivationDate': '2021-01-03T12:00:00Z',
+    'lastModifiedBy': 'someone',
+    'lastModifiedDate': '2021-01-03T12:00:00Z',
+    'signAndServe': True,
+    'signAndServeAlgorithm': 'ECDSA_P256_SHA256',
+    'type': 'PRIMARY',
+    'versionId': 'ae02357c-693d-4ac4-b33d-8352d9b7c786',
+    'zone': 'unit.tests',
+}
+
+ZONE_UNSIGNED = dict(
+    ZONE_SIGNED, signAndServe=False, signAndServeAlgorithm=None
+)
+
+CURRENT_RECORDS = {
+    'dnskeyRecord': _dnskey_record(KSK_DNSKEY),
+    'dsRecord': _ds_record(KSK_DS),
+    'expectedTtl': 3600,
+    'lastModifiedDate': '2021-06-02T17:42:35.456Z',
+}
+
+NEW_RECORDS = {
+    'dnskeyRecord': _dnskey_record(NEW_KSK_DNSKEY),
+    'dsRecord': _ds_record(NEW_KSK_DS),
+    'expectedTtl': 3600,
+    'lastModifiedDate': '2021-06-03T17:42:35.456Z',
+}
+
+
+def _status(alerts=[], zone='unit.tests', **records):
+    status = {'zone': zone, 'alerts': alerts}
+    status.update(records)
+    return {'dnsSecStatuses': [status]}
+
+
+class TestEdgeDnsProviderDnssec(TestCase):
+    def _provider(self, **kwargs):
+        return AkamaiProvider(
+            'test',
+            's',
+            'akam.com',
+            'atok',
+            'ctok',
+            'cid',
+            'gid',
+            strict_supports=False,
+            **kwargs,
+        )
+
+    def _mock_signed(self, mock, zone=ZONE_SIGNED, status=None, matching=[]):
+        mock.get(ZONE_URL, json=zone)
+        if status is None:
+            status = _status(currentRecords=CURRENT_RECORDS)
+        mock.post(STATUS_URL, json=status)
+        mock.get(MATCHING_URL, json={'matchingKeyTags': matching})
+
+    def _history(self, mock):
+        return [
+            (r.method, r.path.split('/config-dns/v2/')[1])
+            for r in mock.request_history
+        ]
+
+    def test_supports_dnssec(self):
+        self.assertTrue(AkamaiProvider.SUPPORTS_DNSSEC)
+
+    def test_dnssec_algorithm(self):
+        self.assertEqual(
+            'ECDSA_P256_SHA256', self._provider()._dnssec_algorithm
+        )
+        self.assertEqual(
+            'RSA_SHA256',
+            self._provider(dnssec_algorithm='RSA_SHA256')._dnssec_algorithm,
+        )
+        with self.assertRaises(ProviderException) as ctx:
+            self._provider(dnssec_algorithm='ECDSAP256SHA256')
+        self.assertIn(
+            'unsupported dnssec_algorithm "ECDSAP256SHA256"', str(ctx.exception)
+        )
+
+    def test_client(self):
+        client = self._provider()._dns_client
+        with requests_mock() as mock:
+            mock.put(ZONE_URL, json={'zone': 'unit.tests'})
+            mock.post(STATUS_URL, json={'dnsSecStatuses': []})
+            mock.get(MATCHING_URL, json={'matchingKeyTags': [1]})
+
+            client.zone_update('unit.tests', {'signAndServe': True})
+            client.zone_dnssec_status('unit.tests')
+            resp = client.zone_matching_ds_key_tags('unit.tests')
+
+            self.assertEqual({'matchingKeyTags': [1]}, resp.json())
+            put, post, get = mock.request_history
+        self.assertEqual({'signAndServe': True}, put.json())
+        self.assertEqual({'zones': ['unit.tests']}, post.json())
+        self.assertEqual('GET', get.method)
+
+    def test_dnssec_state_missing_zone(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, status_code=404)
+            self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+
+    def test_dnssec_state_alias(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=dict(ZONE_UNSIGNED, type='ALIAS'))
+            with self.assertRaises(ProviderException) as ctx:
+                provider._dnssec_state(zone)
+        self.assertIn('ALIAS zone', str(ctx.exception))
+        self.assertIn('target zone', str(ctx.exception))
+
+    def test_dnssec_state_unsigned(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_UNSIGNED)
+            state = provider._dnssec_state(zone)
+            # no DNSSEC status lookups for an unsigned zone
+            self.assertEqual([('GET', 'zones/unit.tests')], self._history(mock))
+        self.assertEqual(
+            {
+                'signing': False,
+                'provider_state': 'type=PRIMARY, signAndServe=false, '
+                'algorithm=none, alerts=none',
+            },
+            state,
+        )
+
+        # signAndServe left out
+        unset = dict(ZONE_UNSIGNED)
+        del unset['signAndServe']
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=unset)
+            self.assertIs(False, provider._dnssec_state(zone)['signing'])
+
+    def test_dnssec_state_signed(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            self._mock_signed(mock, matching=[44357])
+            state = provider._dnssec_state(zone)
+            history = self._history(mock)
+        self.assertEqual(
+            {
+                'signing': True,
+                'in_progress': False,
+                'parent_ds_seen': True,
+                'provider_state': 'type=PRIMARY, signAndServe=true, '
+                'algorithm=ECDSA_P256_SHA256, alerts=none',
+            },
+            state,
+        )
+        self.assertEqual(
+            [
+                ('GET', 'zones/unit.tests'),
+                ('POST', 'zones/dns-sec-status'),
+                ('GET', 'zones/unit.tests/matching-ds-record-key-tags'),
+            ],
+            history,
+        )
+
+    def test_dnssec_state_parent_ds_seen(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        for alerts, expected in (
+            # the parent has a DS, but for a different key
+            (['WRONG_DNSKEY'], True),
+            (['OLD_DNSKEY'], True),
+            (['PARENT_DS_MISSING'], False),
+            (['NON_AKAMAI_AUTHORITIES', 'PARENT_DS_MISSING'], False),
+            ([], None),
+            (['NON_AKAMAI_AUTHORITIES'], None),
+        ):
+            with requests_mock() as mock:
+                self._mock_signed(
+                    mock, status=_status(alerts, currentRecords=CURRENT_RECORDS)
+                )
+                state = provider._dnssec_state(zone)
+            self.assertIs(expected, state['parent_ds_seen'], alerts)
+            self.assertIn(
+                f'alerts={",".join(alerts) or "none"}', state['provider_state']
+            )
+
+        # matching key tags that 404 are unknown, the alerts decide
+        with requests_mock() as mock:
+            self._mock_signed(
+                mock,
+                status=_status(
+                    ['PARENT_DS_MISSING'], currentRecords=CURRENT_RECORDS
+                ),
+            )
+            mock.get(MATCHING_URL, status_code=404)
+            self.assertIs(False, provider._dnssec_state(zone)['parent_ds_seen'])
+
+        # and a missing matchingKeyTags is empty
+        with requests_mock() as mock:
+            self._mock_signed(mock)
+            mock.get(MATCHING_URL, json={})
+            self.assertIsNone(provider._dnssec_state(zone)['parent_ds_seen'])
+
+    def test_dnssec_state_in_progress(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        for status in (
+            # no status for the zone yet, or only for another zone
+            {'dnsSecStatuses': []},
+            {},
+            _status(zone='other.tests', currentRecords=CURRENT_RECORDS),
+            # a status without keys yet
+            _status(),
+            _status(currentRecords={}),
+            _status(currentRecords={'dnskeyRecord': None}),
+        ):
+            with requests_mock() as mock:
+                self._mock_signed(mock, status=status)
+                state = provider._dnssec_state(zone)
+            self.assertIs(True, state['in_progress'], status)
+            self.assertIs(True, state['signing'])
+            self.assertIsNone(state['parent_ds_seen'])
+
+        # dns-sec-status 404
+        with requests_mock() as mock:
+            self._mock_signed(mock)
+            mock.post(STATUS_URL, status_code=404)
+            self.assertIs(True, provider._dnssec_state(zone)['in_progress'])
+
+        # the status zone name is matched without case or trailing dot
+        with requests_mock() as mock:
+            self._mock_signed(
+                mock,
+                status=_status(
+                    zone='Unit.Tests.', currentRecords=CURRENT_RECORDS
+                ),
+            )
+            self.assertIs(False, provider._dnssec_state(zone)['in_progress'])
+
+    def test_dnssec_state_errors(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, status_code=500)
+            with self.assertRaises(HTTPError):
+                provider._dnssec_state(zone)
+
+        with requests_mock() as mock:
+            self._mock_signed(mock)
+            mock.get(MATCHING_URL, status_code=500)
+            with self.assertRaises(HTTPError):
+                provider._dnssec_state(zone)
+
+    def test_dnssec_keys(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            self._mock_signed(mock)
+            keys = provider._dnssec_keys(zone)
+        # the DNSKEY and Akamai's DS as rdata, the DS as Akamai presents it
+        digest = KSK_DS.split(' ')[3].upper()
+        self.assertEqual(
+            [
+                {
+                    'dnskey': KSK_DNSKEY,
+                    'ds': [f'44357 13 2 {digest}'],
+                    'state': 'active',
+                }
+            ],
+            keys,
+        )
+
+    def test_dnssec_keys_rotation(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            self._mock_signed(
+                mock,
+                status=_status(
+                    ['OLD_DNSKEY'],
+                    currentRecords=CURRENT_RECORDS,
+                    newRecords=NEW_RECORDS,
+                ),
+            )
+            keys = provider._dnssec_keys(zone)
+        self.assertEqual(
+            [(KSK_DNSKEY, 'active'), (NEW_KSK_DNSKEY, 'published')],
+            [(k['dnskey'], k['state']) for k in keys],
+        )
+        self.assertEqual(
+            [['44357'], ['63331']],
+            [[ds.split(' ')[0] for ds in k['ds']] for k in keys],
+        )
+        # nothing but the contract's keys
+        for key in keys:
+            self.assertEqual({'dnskey', 'ds', 'state'}, set(key))
+
+    def test_dnssec_keys_none(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        # missing zone
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, status_code=404)
+            self.assertEqual([], provider._dnssec_keys(zone))
+
+        # unsigned and alias zones, no status lookup
+        for config in (
+            ZONE_UNSIGNED,
+            dict(ZONE_SIGNED, type='ALIAS'),
+            dict(ZONE_SIGNED, signAndServe=None),
+        ):
+            with requests_mock() as mock:
+                mock.get(ZONE_URL, json=config)
+                self.assertEqual([], provider._dnssec_keys(zone))
+                self.assertEqual(
+                    [('GET', 'zones/unit.tests')], self._history(mock)
+                )
+
+        # no status for the zone
+        for status in (
+            {'dnsSecStatuses': []},
+            _status(zone='other.tests', currentRecords=CURRENT_RECORDS),
+        ):
+            with requests_mock() as mock:
+                self._mock_signed(mock, status=status)
+                self.assertEqual([], provider._dnssec_keys(zone))
+        with requests_mock() as mock:
+            self._mock_signed(mock)
+            mock.post(STATUS_URL, status_code=404)
+            self.assertEqual([], provider._dnssec_keys(zone))
+
+        # keys still being generated
+        with requests_mock() as mock:
+            self._mock_signed(mock, status=_status())
+            self.assertEqual([], provider._dnssec_keys(zone))
+
+    def test_dnssec_keys_unparseable(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        status = _status(
+            currentRecords={
+                'dnskeyRecord': 'unit.tests. 7200 IN DNSKEY garbage',
+                'dsRecord': _ds_record(KSK_DS),
+            },
+            newRecords={
+                'dnskeyRecord': NEW_KSK_DNSKEY,
+                'dsRecord': 'unit.tests. 86400 IN DS 1 2',
+            },
+        )
+        with requests_mock() as mock:
+            self._mock_signed(mock, status=status)
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                keys = provider._dnssec_keys(zone)
+        # the unparseable DNSKEY's key is skipped, the unparseable DS is left
+        # out of its key
+        self.assertEqual(
+            [{'dnskey': NEW_KSK_DNSKEY, 'state': 'published'}], keys
+        )
+        self.assertEqual(2, len(logs.output))
+        self.assertIn('DNSKEY garbage', logs.output[0])
+        self.assertIn('DS 1 2', logs.output[1])
+
+    def test_dnssec_rdata(self):
+        provider = self._provider()
+        rdata = provider._dnssec_rdata
+        for value, _type, expected in (
+            (_dnskey_record(KSK_DNSKEY), 'DNSKEY', KSK_DNSKEY),
+            # bare rdata
+            (KSK_DNSKEY, 'DNSKEY', KSK_DNSKEY),
+            # parentheses attached or not, multi-line
+            (
+                'unit.tests. 7200 IN DNSKEY 257 3 8 (\n  AwEAAa\n  bcd= )',
+                'DNSKEY',
+                '257 3 8 AwEAAabcd=',
+            ),
+            ('257 3 8 (AwEAAa bcd=)', 'DNSKEY', '257 3 8 AwEAAabcd='),
+            # lower case type
+            ('unit.tests. 86400 in ds 1 13 2 (ABCD)', 'DS', '1 13 2 ABCD'),
+            (None, 'DS', None),
+            ('', 'DS', None),
+        ):
+            self.assertEqual(expected, rdata(value, _type), value)
+
+        for value in (
+            'unit.tests. 86400 IN DS 1 13 2',
+            'unit.tests. 86400 IN DS a 13 2 abcd',
+            'nonsense',
+        ):
+            with self.assertLogs(provider.log, 'WARNING'):
+                self.assertIsNone(rdata(value, 'DS'), value)
+
+    def _plan(self, operations, exists=True, meta=True):
+        zone = Zone('unit.tests.', [])
+        return Plan(
+            existing=zone,
+            desired=zone,
+            changes=[],
+            exists=exists,
+            meta=(
+                {
+                    'dnssec': {
+                        'state': {'signing': False},
+                        'enabled': True,
+                        'operations': operations,
+                    }
+                }
+                if meta
+                else None
+            ),
+        )
+
+    def test_apply_enable(self):
+        provider = self._provider(dnssec_algorithm='ECDSA_P384_SHA384')
+        plan = self._plan(['enable'])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_UNSIGNED)
+            mock.put(ZONE_URL, json={})
+            # core's _dnssec_log_ds, created so this runs on cores without it
+            with patch.object(
+                AkamaiProvider, '_dnssec_log_ds', create=True
+            ) as log_ds:
+                provider._apply(plan)
+            history = self._history(mock)
+            put = mock.request_history[-1]
+        self.assertEqual(
+            [
+                ('GET', 'zones/unit.tests'),
+                ('GET', 'zones/unit.tests'),
+                ('PUT', 'zones/unit.tests'),
+            ],
+            history,
+        )
+        # only the writable properties
+        self.assertEqual(
+            {
+                'comment': 'managed',
+                'contractId': 'cid',
+                'signAndServe': True,
+                'signAndServeAlgorithm': 'ECDSA_P384_SHA384',
+                'type': 'PRIMARY',
+                'zone': 'unit.tests',
+            },
+            loads(put.body),
+        )
+        # never skip Akamai's safety check
+        self.assertEqual('', put.query)
+        log_ds.assert_called_once_with(plan.desired)
+
+    def test_apply_enable_new_zone(self):
+        provider = self._provider()
+        plan = self._plan(['enable'], exists=False)
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, status_code=404)
+            mock.post(f'{BASE_URL}/zones', status_code=201)
+            mock.post(f'{BASE_URL}/changelists', status_code=201)
+            mock.post(
+                f'{BASE_URL}/changelists/unit.tests/submit', status_code=204
+            )
+            with patch.object(
+                AkamaiProvider, '_dnssec_log_ds', create=True
+            ) as log_ds:
+                provider._apply(plan)
+            history = self._history(mock)
+            create = mock.request_history[1]
+        # signed when created, no PUT
+        self.assertEqual(
+            [
+                ('GET', 'zones/unit.tests'),
+                ('POST', 'zones'),
+                ('POST', 'changelists'),
+                ('POST', 'changelists/unit.tests/submit'),
+            ],
+            history,
+        )
+        self.assertEqual(
+            {
+                'zone': 'unit.tests',
+                'type': 'primary',
+                'comment': None,
+                'masters': [],
+                'signAndServe': True,
+                'signAndServeAlgorithm': 'ECDSA_P256_SHA256',
+            },
+            loads(create.body),
+        )
+        log_ds.assert_called_once_with(plan.desired)
+
+    def test_apply_new_zone_without_dnssec(self):
+        provider = self._provider()
+        for plan in (
+            self._plan([], exists=False),
+            self._plan(None, exists=False, meta=False),
+        ):
+            with requests_mock() as mock:
+                mock.get(ZONE_URL, status_code=404)
+                mock.post(ANY, status_code=201)
+                with patch.object(
+                    AkamaiProvider, '_dnssec_log_ds', create=True
+                ) as log_ds:
+                    provider._apply(plan)
+                create = mock.request_history[1]
+            # the create body is unchanged
+            self.assertEqual(
+                {
+                    'zone': 'unit.tests',
+                    'type': 'primary',
+                    'comment': None,
+                    'masters': [],
+                },
+                loads(create.body),
+            )
+            log_ds.assert_not_called()
+
+    def test_apply_stop_signing(self):
+        provider = self._provider()
+        plan = self._plan(['stop_signing'])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_SIGNED)
+            mock.put(ZONE_URL, json={})
+            with patch.object(
+                AkamaiProvider, '_dnssec_log_ds', create=True
+            ) as log_ds:
+                with self.assertLogs(provider.log, 'WARNING') as logs:
+                    provider._apply(plan)
+            put = mock.request_history[-1]
+        self.assertEqual('PUT', put.method)
+        self.assertEqual('', put.query)
+        self.assertEqual(
+            {
+                'comment': 'managed',
+                'contractId': 'cid',
+                'signAndServe': False,
+                'signAndServeAlgorithm': 'ECDSA_P256_SHA256',
+                'type': 'PRIMARY',
+                'zone': 'unit.tests',
+            },
+            loads(put.body),
+        )
+        self.assertIn('discards its keys', logs.output[0])
+        log_ds.assert_not_called()
+
+    def test_apply_unsupported_operation(self):
+        provider = self._provider()
+        plan = self._plan(['withdraw_ds'])
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_SIGNED)
+            with self.assertRaises(ProviderException) as ctx:
+                provider._apply(plan)
+            self.assertEqual(1, len(mock.request_history))
+        self.assertIn(
+            'unsupported DNSSEC operation withdraw_ds', str(ctx.exception)
+        )
+
+    def test_apply_without_dnssec(self):
+        provider = self._provider()
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_SIGNED)
+            provider._apply(self._plan(None, meta=False))
+            provider._apply(self._plan([]))
+            self.assertEqual(
+                [('GET', 'zones/unit.tests')] * 2, self._history(mock)
+            )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_dnssec_keys_core(self):
+        # passes core's validation, which computes the key tags and DS and
+        # checks Akamai's DS against them
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            self._mock_signed(
+                mock,
+                status=_status(
+                    ['OLD_DNSKEY'],
+                    currentRecords=CURRENT_RECORDS,
+                    newRecords=NEW_RECORDS,
+                ),
+            )
+            keys = provider.dnssec_keys(zone)
+        self.assertEqual(
+            [(44357, 'ksk', 'active'), (63331, 'ksk', 'published')],
+            [(k['key_tag'], k['role'], k['state']) for k in keys],
+        )
+        self.assertEqual(
+            [[KSK_DS], [NEW_KSK_DS]],
+            [[ds.to_rdata_text() for ds in k['ds']] for k in keys],
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_dnssec_keys_core_ds_mismatch(self):
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        with requests_mock() as mock:
+            self._mock_signed(
+                mock,
+                status=_status(
+                    currentRecords=dict(
+                        CURRENT_RECORDS, dsRecord=_ds_record(NEW_KSK_DS)
+                    )
+                ),
+            )
+            with self.assertRaises(ProviderException) as ctx:
+                provider.dnssec_keys(zone)
+        self.assertIn("doesn't match its dnskey", str(ctx.exception))
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_plan_enable(self):
+        provider = self._provider()
+        desired = Zone('unit.tests.', [], dnssec={'enabled': True})
+        with requests_mock() as mock:
+            # the zone doesn't exist yet
+            mock.get(ANY, status_code=404)
+            plan = provider.plan(desired)
+        self.assertFalse(plan.exists)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        self.assertEqual(
+            {'signing': False},
+            {'signing': plan.meta['dnssec']['state']['signing']},
+        )
+
+        # a signed zone with nothing to do
+        with requests_mock() as mock:
+            mock.get(f'{ZONE_URL}/recordsets', json={'recordsets': []})
+            self._mock_signed(mock, matching=[44357])
+            self.assertIsNone(provider.plan(desired))
+
+        # turning signing off is planned, with what Akamai reports about the
+        # parent's DS for the manager's safety checks
+        desired = Zone('unit.tests.', [], dnssec={'enabled': False})
+        for matching, alerts, expected in (
+            ([44357], [], True),
+            ([], ['PARENT_DS_MISSING'], False),
+        ):
+            with requests_mock() as mock:
+                mock.get(f'{ZONE_URL}/recordsets', json={'recordsets': []})
+                self._mock_signed(
+                    mock,
+                    status=_status(alerts, currentRecords=CURRENT_RECORDS),
+                    matching=matching,
+                )
+                plan = provider.plan(desired)
+            dnssec = plan.meta['dnssec']
+            self.assertEqual(['stop_signing'], dnssec['operations'])
+            self.assertIs(expected, dnssec['state']['parent_ds_seen'])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_dnssec_state_core(self):
+        # core accepts the states as they are
+        provider = self._provider()
+        zone = Zone('unit.tests.', [])
+        for status in (
+            _status(currentRecords=CURRENT_RECORDS),
+            _status(['PARENT_DS_MISSING'], currentRecords=CURRENT_RECORDS),
+            _status(),
+        ):
+            with requests_mock() as mock:
+                self._mock_signed(mock, status=status)
+                state = provider._dnssec_normalize_state(
+                    zone, provider._dnssec_state(zone)
+                )
+            self.assertIs(True, state['signing'])
+            self.assertIs(True, state['can_stop_signing'])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_apply_enable_logs_ds(self):
+        provider = self._provider()
+        plan = self._plan(['enable'])
+        with requests_mock() as mock:
+            mock.put(ZONE_URL, json={})
+            # signed by the time the keys are looked up
+            mock.get(
+                ZONE_URL,
+                [
+                    {'json': ZONE_UNSIGNED},
+                    {'json': ZONE_UNSIGNED},
+                    {'json': ZONE_SIGNED},
+                ],
+            )
+            mock.post(STATUS_URL, json=_status(currentRecords=CURRENT_RECORDS))
+            with self.assertLogs(provider.log, 'INFO') as logs:
+                provider._apply(plan)
+        output = '\n'.join(logs.output)
+        self.assertIn(KSK_DS, output)
