@@ -3,10 +3,12 @@
 #
 from collections import defaultdict
 from logging import getLogger
+from re import compile as re_compile
 from urllib.parse import urljoin
 
 from akamai.edgegrid import EdgeGridAuth
 from requests import Session
+from requests.exceptions import RequestException
 
 from octodns import __VERSION__ as octodns_version
 from octodns.provider import ProviderException
@@ -182,6 +184,12 @@ class AkamaiProvider(BaseProvider):
         'ECDSA_P256_SHA256',
         'ECDSA_P384_SHA384',
     )
+
+    # The digest lengths of the DS digest types core can check, in hex
+    # characters
+    DS_DIGEST_LENGTHS = {1: 40, 2: 64, 4: 96}
+    _HEX_RE = re_compile(r'[0-9A-Fa-f]+')
+    _BASE64_RE = re_compile(r'[A-Za-z0-9+/=]+')
 
     # The zone properties a PUT to zones/{zone} accepts, the API rejects any
     # others, e.g. the read-only ones a GET returns
@@ -391,6 +399,40 @@ class AkamaiProvider(BaseProvider):
             params['signAndServeAlgorithm'] = self._dnssec_algorithm
         self._dns_client.zone_update(zone_name, params)
 
+    def _process_desired_zone(self, desired, *args, **kwargs):
+        desired = super()._process_desired_zone(desired, *args, **kwargs)
+        # desired.dnssec only exists in octoDNS cores with DNSSEC support
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if dnssec.get('enabled') is True:
+            config = self._zone_get_or_none(desired.name[:-1])
+            if config is not None and self._is_alias(config):
+                # Akamai: "Alias zones are not compatible with DNSSEC."
+                self.supports_warn_or_except(
+                    f'DNSSEC not supported for ALIAS zone {desired.decoded_name}',
+                    'ignoring dnssec config',
+                )
+                desired.dnssec = {}
+        return desired
+
+    def _dnssec_operations(self, zone, state, enabled):
+        operations = super()._dnssec_operations(zone, state, enabled)
+        if self.DNSSEC_OPERATION_ENABLE in operations:
+            config = self._zone_get_or_none(zone.name[:-1]) or {}
+            alias_count = config.get('aliasCount') or 0
+            if alias_count > 0:
+                # Akamai: "Base zones with DNSSEC enabled can't have any
+                # aliases."
+                raise ProviderException(
+                    f'{zone.decoded_name}: unable to enable DNSSEC, Akamai '
+                    f"doesn't allow DNSSEC on a zone with alias zones and it "
+                    f'has {alias_count}, remove the alias zones or point them '
+                    'at another zone first'
+                )
+        return operations
+
+    def _is_alias(self, config):
+        return str(config.get('type', '')).upper() == 'ALIAS'
+
     def _zone_get_or_none(self, zone_name):
         try:
             return self._dns_client.zone_get(zone_name).json()
@@ -413,6 +455,20 @@ class AkamaiProvider(BaseProvider):
             resp = self._dns_client.zone_matching_ds_key_tags(zone_name)
             matching = resp.json().get('matchingKeyTags') or []
         except AkamaiClientNotFound:
+            self.log.debug(
+                '_dnssec_parent_ds_seen: no matching DS key tags for %s',
+                zone_name,
+            )
+            matching = []
+        except RequestException as e:
+            # not worth failing the plan over, the alerts below come from
+            # Akamai's DNSSEC status and still apply
+            self.log.warning(
+                'unable to get the matching DS key tags for %s, relying on '
+                'its DNSSEC alerts: %s',
+                zone_name,
+                e,
+            )
             matching = []
         if matching:
             return True
@@ -426,25 +482,79 @@ class AkamaiProvider(BaseProvider):
 
     def _dnssec_rdata(self, value, _type):
         '''
-        Turn one of Akamai's DNSSEC record strings, a full record such as
-        ``example.com. 7200 IN DNSKEY 257 3 8 (AwEAA...)``, or just its rdata,
-        into rdata presentation text, ``257 3 8 AwEAA...``. Returns None when
-        there's no value or it can't be parsed.
+        Turn one of Akamai's DNSSEC record strings into a list of rdata
+        presentation texts, one per record. Each record is a full record such
+        as ``example.com. 7200 IN DNSKEY 257 3 8 (AwEAA...)`` or just its
+        rdata, in zone file syntax: ``;`` comments, and parentheses that
+        group lines into one record. e.g. ``257 3 8 AwEAA...``
+
+        Returns None, with a warning, when any record can't be parsed, and an
+        empty list when there's no value.
         '''
         if not value:
-            return None
-        tokens = str(value).replace('(', ' ').replace(')', ' ').split()
-        upper = [t.upper() for t in tokens]
-        if _type in upper:
-            tokens = tokens[upper.index(_type) + 1 :]
-        if len(tokens) < 4 or not all(t.isdigit() for t in tokens[:3]):
+            return []
+        lines = []
+        current = []
+        depth = 0
+        for line in str(value).splitlines():
+            # drop comments
+            line = line.split(';', 1)[0]
+            for char in line:
+                if char in '()':
+                    depth += 1 if char == '(' else -1
+                    # nested or unopened parentheses
+                    if depth not in (0, 1):
+                        break
+            if depth not in (0, 1):
+                break
+            # lines inside parentheses are one record
+            current.append(line.replace('(', ' ').replace(')', ' '))
+            if depth == 0:
+                lines.append(' '.join(current))
+                current = []
+        if depth != 0:
             self.log.warning(
-                '_dnssec_rdata: unable to parse %s record "%s", skipping it',
+                '_dnssec_rdata: unbalanced parentheses in %s records "%s", '
+                'skipping them',
                 _type,
                 value,
             )
             return None
-        return ' '.join(tokens[:3] + [''.join(tokens[3:])])
+
+        rdatas = []
+        for line in lines:
+            tokens = line.split()
+            if not tokens:
+                continue
+            upper = [t.upper() for t in tokens]
+            if _type in upper:
+                tokens = tokens[upper.index(_type) + 1 :]
+            rdata = self._dnssec_rdata_text(tokens, _type)
+            if rdata is None:
+                self.log.warning(
+                    '_dnssec_rdata: unable to parse %s record "%s" in "%s", '
+                    'skipping them',
+                    _type,
+                    line.strip(),
+                    value,
+                )
+                return None
+            rdatas.append(rdata)
+        return rdatas
+
+    def _dnssec_rdata_text(self, tokens, _type):
+        if len(tokens) < 4 or not all(t.isdigit() for t in tokens[:3]):
+            return None
+        data = ''.join(tokens[3:])
+        if _type == 'DS':
+            if not self._HEX_RE.fullmatch(data):
+                return None
+            length = self.DS_DIGEST_LENGTHS.get(int(tokens[2]))
+            if length is not None and len(data) != length:
+                return None
+        elif not self._BASE64_RE.fullmatch(data):
+            return None
+        return ' '.join(tokens[:3] + [data])
 
     def _dnssec_state(self, zone):
         self.log.debug('_dnssec_state: zone=%s', zone.decoded_name)
@@ -454,28 +564,30 @@ class AkamaiProvider(BaseProvider):
             # a zone that doesn't exist yet isn't signed
             return {'signing': False}
         _type = str(config.get('type', '')).upper()
-        if _type == 'ALIAS':
-            raise ProviderException(
-                f'{zone.decoded_name} is an Akamai ALIAS zone, it serves '
-                'its target zone\'s content and can\'t be signed itself, '
-                'configure DNSSEC on the target zone instead'
-            )
-        signing = config.get('signAndServe') is True
+        # Akamai: "Alias zones are not compatible with DNSSEC.",
+        # _process_desired_zone refuses enabling it
+        sign_and_serve = config.get('signAndServe') is True
+        signing = sign_and_serve and _type != 'ALIAS'
         algorithm = config.get('signAndServeAlgorithm') or 'none'
         state = {'signing': signing}
         alerts = []
+        keys = 'none'
         if signing:
             status = self._dnssec_status(zone_name) or {}
             current = status.get('currentRecords') or {}
-            # no KSK yet, Akamai is still generating the keys
-            state['in_progress'] = not current.get('dnskeyRecord')
+            # Akamai has no documented indicator for keys still being
+            # generated, and a zone that isn't signing is simply left out of
+            # its DNSSEC status, so in_progress is never reported, it could
+            # hold the zone forever. Missing keys are only shown here.
+            keys = 'ready' if current.get('dnskeyRecord') else 'pending'
             alerts = status.get('alerts') or []
             state['parent_ds_seen'] = self._dnssec_parent_ds_seen(
                 zone_name, alerts
             )
         state['provider_state'] = (
-            f'type={_type}, signAndServe={str(signing).lower()}, '
-            f'algorithm={algorithm}, alerts={",".join(alerts) or "none"}'
+            f'type={_type}, signAndServe={str(sign_and_serve).lower()}, '
+            f'algorithm={algorithm}, keys={keys}, '
+            f'alerts={",".join(alerts) or "none"}'
         )
         self.log.debug('_dnssec_state:   state=%s', state)
         return state
@@ -488,7 +600,7 @@ class AkamaiProvider(BaseProvider):
         config = self._zone_get_or_none(zone_name)
         if (
             config is None
-            or str(config.get('type', '')).upper() == 'ALIAS'
+            or self._is_alias(config)
             or config.get('signAndServe') is not True
         ):
             return []
@@ -498,17 +610,32 @@ class AkamaiProvider(BaseProvider):
         keys = []
         for field, state in (
             ('currentRecords', 'active'),
-            ('newRecords', 'published'),
+            # Akamai doesn't document whether the new KSK of a rotation is
+            # in the zone's DNSKEY set yet, unpublished is the safe
+            # assumption, its DS isn't logged for publishing
+            ('newRecords', 'unpublished'),
         ):
             records = status.get(field) or {}
-            dnskey = self._dnssec_rdata(records.get('dnskeyRecord'), 'DNSKEY')
-            if dnskey is None:
+            value = records.get('dnskeyRecord')
+            dnskeys = self._dnssec_rdata(value, 'DNSKEY')
+            if dnskeys is None or not value:
+                # no key, or one that can't be parsed, already logged
                 continue
-            key = {'dnskey': dnskey, 'state': state}
-            # Akamai's own DS, core checks it against the DNSKEY
+            if len(dnskeys) != 1:
+                self.log.warning(
+                    '_dnssec_keys: expected one DNSKEY record in "%s" for %s, '
+                    'found %d, skipping it',
+                    value,
+                    zone.decoded_name,
+                    len(dnskeys),
+                )
+                continue
+            key = {'dnskey': dnskeys[0], 'state': state}
+            # Akamai's own DS records, core checks them against the DNSKEY,
+            # when any can't be parsed core computes the DS itself
             ds = self._dnssec_rdata(records.get('dsRecord'), 'DS')
-            if ds is not None:
-                key['ds'] = [ds]
+            if ds:
+                key['ds'] = ds
             keys.append(key)
         return keys
 
