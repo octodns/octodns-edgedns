@@ -318,9 +318,11 @@ class AkamaiProvider(BaseProvider):
         changes = plan.changes
         self.log.debug('apply: zone=%s, chnges=%d', desired.name, len(changes))
 
-        # Plan.meta only exists from octoDNS 1.11
-        meta = getattr(plan, 'meta', None) or {}
-        operations = meta.get('dnssec', {}).get('operations', [])
+        # Plan.dnssec_meta only exists in octoDNS cores with DNSSEC support,
+        # the only ones that plan DNSSEC operations. It's None unless the
+        # desired zone configures dnssec.enabled and there are operations.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        operations = dnssec_meta['dnssec']['operations'] if dnssec_meta else []
         enabled_on_create = False
 
         zone_name = desired.name[:-1]

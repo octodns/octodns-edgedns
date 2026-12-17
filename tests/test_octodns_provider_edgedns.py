@@ -894,9 +894,17 @@ class TestEdgeDnsProviderDnssec(TestCase):
                     )
                     self.assertEqual([], mock.request_history)
 
-    def _plan(self, operations, exists=True, meta=True):
-        zone = Zone('unit.tests.', [])
-        return Plan(
+    def _plan(self, operations, exists=True, meta=True, dnssec=True):
+        # Plan.dnssec_meta only has the operations when the desired zone
+        # configures dnssec.enabled, a Zone argument cores without DNSSEC
+        # support don't have
+        kwargs = (
+            {'dnssec': {'enabled': True}}
+            if dnssec and CORE_SUPPORTS_DNSSEC
+            else {}
+        )
+        zone = Zone('unit.tests.', [], **kwargs)
+        plan = Plan(
             existing=zone,
             desired=zone,
             changes=[],
@@ -913,6 +921,17 @@ class TestEdgeDnsProviderDnssec(TestCase):
                 else None
             ),
         )
+        if not hasattr(Plan, 'dnssec_meta'):
+            # TODO(dnssec): remove this stand-in once octodns core with DNSSEC
+            # support is released. Released cores have no Plan.dnssec_meta and
+            # never plan DNSSEC operations, this lets the apply tests cover
+            # the provider's DNSSEC operations there too.
+            plan.dnssec_meta = (
+                {'dnssec': plan.meta['dnssec']}
+                if dnssec and meta and operations
+                else None
+            )
+        return plan
 
     def test_apply_enable(self):
         provider = self._provider(dnssec_algorithm='ECDSA_P384_SHA384')
@@ -1055,6 +1074,21 @@ class TestEdgeDnsProviderDnssec(TestCase):
         self.assertIn(
             'unsupported DNSSEC operation withdraw_ds', str(ctx.exception)
         )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    def test_apply_ignores_operations_without_dnssec_config(self):
+        # operations in meta are only acted on when the desired zone
+        # configures dnssec.enabled, which is what Plan.dnssec_meta checks
+        provider = self._provider()
+        plan = self._plan(['enable'], dnssec=False)
+        self.assertIsNone(plan.dnssec_meta)
+        with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_UNSIGNED)
+            with patch.object(provider, '_dnssec_log_ds') as log_ds:
+                provider._apply(plan)
+            self.assertEqual([('GET', 'zones/unit.tests')], self._history(mock))
+        log_ds.assert_not_called()
 
     def test_apply_without_dnssec(self):
         provider = self._provider()
