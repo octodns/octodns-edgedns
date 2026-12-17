@@ -172,8 +172,9 @@ class AkamaiProvider(BaseProvider):
     SUPPORTS_DYNAMIC = False
     SUPPORTS_MULTIVALUE_PTR = True
     SUPPORTS_DNSSEC = True
-    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
-    # that applying a plan doesn't depend on a core version that has them
+    # The values of core's DnssecOperation members, which are str enums that
+    # compare equal to these, spelled out so that applying a plan doesn't
+    # depend on a core version that has them
     DNSSEC_OPERATION_ENABLE = 'enable'
     DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
 
