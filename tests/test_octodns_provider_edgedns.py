@@ -10,6 +10,7 @@ from requests import HTTPError
 from requests_mock import ANY
 from requests_mock import mock as requests_mock
 
+from octodns.provider import SupportsException
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record
 from octodns.zone import Zone
@@ -222,3 +223,86 @@ class TestEdgeDnsProvider(TestCase):
                 plan = provider.plan(self.expected)
                 provider._apply(plan)
                 mock_zone_submit.assert_called_once()
+
+    def test_process_desired_zone_empty_txt_values(self):
+        provider = self._provider(strict_supports=False)
+        original = Zone('unit.tests.', [])
+        for name, values in (
+            ('only', ['']),
+            ('mixed', ['', 'foo', '""quoted""']),
+            ('normal', ['foo']),
+        ):
+            original.add_record(
+                Record.new(
+                    original, name, {'ttl': 60, 'type': 'TXT', 'values': values}
+                )
+            )
+
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            got = provider._process_desired_zone(original.copy())
+        self.assertEqual(
+            {'mixed': ['"quoted"', 'foo'], 'normal': ['foo']},
+            {r.name: r.values for r in got.records},
+        )
+        output = '\n'.join(logs.output)
+        self.assertIn(
+            'empty TXT values not supported for only.unit.tests.; '
+            'omitting record',
+            output,
+        )
+        self.assertIn(
+            'empty TXT values not supported for mixed.unit.tests.; '
+            'omitting them',
+            output,
+        )
+        # the source's records weren't modified
+        self.assertEqual(
+            ['', '"quoted"', 'foo'],
+            next(r for r in original.records if r.name == 'mixed').values,
+        )
+
+        provider = self._provider(strict_supports=True)
+        with self.assertRaises(SupportsException) as ctx:
+            provider._process_desired_zone(original.copy())
+        self.assertIn('empty TXT values not supported for', str(ctx.exception))
+
+    def test_plan_empty_txt_values_unmanaged(self):
+        # would raise if the empty values were checked
+        provider = self._provider(strict_supports=True)
+
+        def populate(zone, target=False, lenient=False):
+            zone.add_record(
+                Record.new(
+                    zone, 'txt', {'ttl': 60, 'type': 'TXT', 'value': 'live'}
+                )
+            )
+            return True
+
+        def desired(octodns):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone,
+                    'txt',
+                    {'ttl': 60, 'type': 'TXT', 'value': '', 'octodns': octodns},
+                )
+            )
+            return zone
+
+        for octodns in (
+            {'ignored': True},
+            {'excluded': [provider.id]},
+            {'included': ['other']},
+        ):
+            with patch.object(provider, 'populate', side_effect=populate):
+                # the live record is left alone
+                self.assertIsNone(provider.plan(desired(octodns)))
+
+        # included records are still checked
+        with self.assertRaises(SupportsException):
+            provider._process_desired_zone(desired({'included': [provider.id]}))
+
+    def _provider(self, **kwargs):
+        return AkamaiProvider(
+            'test', 'secret', 'akam.com', 'atok', 'ctok', **kwargs
+        )

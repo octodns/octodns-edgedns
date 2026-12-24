@@ -238,6 +238,32 @@ class AkamaiProvider(BaseProvider):
 
         return exists
 
+    def _process_desired_zone(self, desired):
+        for record in desired.records:
+            if (
+                record.ignored
+                or self.id in record.excluded
+                or (record.included and self.id not in record.included)
+            ):
+                # Not managed here. Removing it from desired would plan a
+                # delete of the existing record.
+                continue
+            elif record._type == 'TXT' and '' in record.values:
+                # Unconfirmed whether the API accepts empty values, if it does
+                # this can be removed
+                msg = f'empty TXT values not supported for {record.fqdn}'
+                values = [v for v in record.values if v]
+                if values:
+                    self.supports_warn_or_except(msg, 'omitting them')
+                    record = record.copy()
+                    record.values = values
+                    desired.add_record(record, replace=True)
+                else:
+                    self.supports_warn_or_except(msg, 'omitting record')
+                    desired.remove_record(record)
+
+        return super()._process_desired_zone(desired)
+
     def _apply(self, plan):
         desired = plan.desired
         changes = plan.changes

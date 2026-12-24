@@ -59,6 +59,8 @@ The contract_id paramater is optional, and only required for creating a new zone
 
 AkamaiProvider supports A, AAAA, CAA, CNAME, DS, HTTPS, LOC, MX, NAPTR, NS, PTR, SRV, SSHFP, SVCB, TLSA, and TXT.
 
+AkamaiProvider doesn't support empty TXT values. If `strict_supports` is `false`, the provider logs a warning and omits them. Otherwise planning fails.
+
 #### Dynamic
 
 AkamaiProvider does not support dynamic records.
