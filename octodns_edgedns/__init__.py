@@ -240,15 +240,7 @@ class AkamaiProvider(BaseProvider):
 
     def _process_desired_zone(self, desired):
         for record in desired.records:
-            if (
-                record.ignored
-                or self.id in record.excluded
-                or (record.included and self.id not in record.included)
-            ):
-                # Not managed here. Removing it from desired would plan a
-                # delete of the existing record.
-                continue
-            elif record._type == 'TXT' and '' in record.values:
+            if record._type == 'TXT' and '' in record.values:
                 # Unconfirmed whether the API accepts empty values, if it does
                 # this can be removed
                 msg = f'empty TXT values not supported for {record.fqdn}'

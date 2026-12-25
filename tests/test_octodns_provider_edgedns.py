@@ -266,42 +266,6 @@ class TestEdgeDnsProvider(TestCase):
             provider._process_desired_zone(original.copy())
         self.assertIn('empty TXT values not supported for', str(ctx.exception))
 
-    def test_plan_empty_txt_values_unmanaged(self):
-        # would raise if the empty values were checked
-        provider = self._provider(strict_supports=True)
-
-        def populate(zone, target=False, lenient=False):
-            zone.add_record(
-                Record.new(
-                    zone, 'txt', {'ttl': 60, 'type': 'TXT', 'value': 'live'}
-                )
-            )
-            return True
-
-        def desired(octodns):
-            zone = Zone('unit.tests.', [])
-            zone.add_record(
-                Record.new(
-                    zone,
-                    'txt',
-                    {'ttl': 60, 'type': 'TXT', 'value': '', 'octodns': octodns},
-                )
-            )
-            return zone
-
-        for octodns in (
-            {'ignored': True},
-            {'excluded': [provider.id]},
-            {'included': ['other']},
-        ):
-            with patch.object(provider, 'populate', side_effect=populate):
-                # the live record is left alone
-                self.assertIsNone(provider.plan(desired(octodns)))
-
-        # included records are still checked
-        with self.assertRaises(SupportsException):
-            provider._process_desired_zone(desired({'included': [provider.id]}))
-
     def _provider(self, **kwargs):
         return AkamaiProvider(
             'test', 'secret', 'akam.com', 'atok', 'ctok', **kwargs
