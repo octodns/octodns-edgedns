@@ -227,6 +227,53 @@ class TestEdgeDnsProvider(TestCase):
                 provider._apply(plan)
                 mock_zone_submit.assert_called_once()
 
+    def test_process_desired_zone_empty_txt_values(self):
+        provider = self._provider(strict_supports=False)
+        original = Zone('unit.tests.', [])
+        for name, values in (
+            ('only', ['']),
+            ('mixed', ['', 'foo', '""quoted""']),
+            ('normal', ['foo']),
+        ):
+            original.add_record(
+                Record.new(
+                    original, name, {'ttl': 60, 'type': 'TXT', 'values': values}
+                )
+            )
+
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            got = provider._process_desired_zone(original.copy())
+        self.assertEqual(
+            {'mixed': ['"quoted"', 'foo'], 'normal': ['foo']},
+            {r.name: r.values for r in got.records},
+        )
+        output = '\n'.join(logs.output)
+        self.assertIn(
+            'empty TXT values not supported for only.unit.tests.; '
+            'omitting record',
+            output,
+        )
+        self.assertIn(
+            'empty TXT values not supported for mixed.unit.tests.; '
+            'omitting them',
+            output,
+        )
+        # the source's records weren't modified
+        self.assertEqual(
+            ['', '"quoted"', 'foo'],
+            next(r for r in original.records if r.name == 'mixed').values,
+        )
+
+        provider = self._provider(strict_supports=True)
+        with self.assertRaises(SupportsException) as ctx:
+            provider._process_desired_zone(original.copy())
+        self.assertIn('empty TXT values not supported for', str(ctx.exception))
+
+    def _provider(self, **kwargs):
+        return AkamaiProvider(
+            'test', 'secret', 'akam.com', 'atok', 'ctok', **kwargs
+        )
+
 
 # octoDNS core's DNSSEC support, unreleased at the time of writing
 CORE_SUPPORTS_DNSSEC = hasattr(BaseProvider, '_dnssec_state')
@@ -939,11 +986,7 @@ class TestEdgeDnsProviderDnssec(TestCase):
         with requests_mock() as mock:
             mock.get(ZONE_URL, json=ZONE_UNSIGNED)
             mock.put(ZONE_URL, json={})
-            # core's _dnssec_log_ds, created so this runs on cores without it
-            with patch.object(
-                AkamaiProvider, '_dnssec_log_ds', create=True
-            ) as log_ds:
-                provider._apply(plan)
+            provider._apply(plan)
             history = self._history(mock)
             put = mock.request_history[-1]
         self.assertEqual(
@@ -968,7 +1011,6 @@ class TestEdgeDnsProviderDnssec(TestCase):
         )
         # never skip Akamai's safety check
         self.assertEqual('', put.query)
-        log_ds.assert_called_once_with(plan.desired)
 
     def test_apply_enable_new_zone(self):
         provider = self._provider()
@@ -980,10 +1022,7 @@ class TestEdgeDnsProviderDnssec(TestCase):
             mock.post(
                 f'{BASE_URL}/changelists/unit.tests/submit', status_code=204
             )
-            with patch.object(
-                AkamaiProvider, '_dnssec_log_ds', create=True
-            ) as log_ds:
-                provider._apply(plan)
+            provider._apply(plan)
             history = self._history(mock)
             create = mock.request_history[1]
         # signed when created, no PUT
@@ -1007,7 +1046,6 @@ class TestEdgeDnsProviderDnssec(TestCase):
             },
             loads(create.body),
         )
-        log_ds.assert_called_once_with(plan.desired)
 
     def test_apply_new_zone_without_dnssec(self):
         provider = self._provider()
@@ -1018,10 +1056,7 @@ class TestEdgeDnsProviderDnssec(TestCase):
             with requests_mock() as mock:
                 mock.get(ZONE_URL, status_code=404)
                 mock.post(ANY, status_code=201)
-                with patch.object(
-                    AkamaiProvider, '_dnssec_log_ds', create=True
-                ) as log_ds:
-                    provider._apply(plan)
+                provider._apply(plan)
                 create = mock.request_history[1]
             # the create body is unchanged
             self.assertEqual(
@@ -1033,7 +1068,6 @@ class TestEdgeDnsProviderDnssec(TestCase):
                 },
                 loads(create.body),
             )
-            log_ds.assert_not_called()
 
     def test_apply_stop_signing(self):
         provider = self._provider()
@@ -1041,11 +1075,8 @@ class TestEdgeDnsProviderDnssec(TestCase):
         with requests_mock() as mock:
             mock.get(ZONE_URL, json=ZONE_SIGNED)
             mock.put(ZONE_URL, json={})
-            with patch.object(
-                AkamaiProvider, '_dnssec_log_ds', create=True
-            ) as log_ds:
-                with self.assertLogs(provider.log, 'WARNING') as logs:
-                    provider._apply(plan)
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                provider._apply(plan)
             put = mock.request_history[-1]
         self.assertEqual('PUT', put.method)
         self.assertEqual('', put.query)
@@ -1061,7 +1092,6 @@ class TestEdgeDnsProviderDnssec(TestCase):
             loads(put.body),
         )
         self.assertIn('discards its keys', logs.output[0])
-        log_ds.assert_not_called()
 
     def test_apply_unsupported_operation(self):
         provider = self._provider()
@@ -1085,10 +1115,8 @@ class TestEdgeDnsProviderDnssec(TestCase):
         self.assertIsNone(plan.dnssec_meta)
         with requests_mock() as mock:
             mock.get(ZONE_URL, json=ZONE_UNSIGNED)
-            with patch.object(provider, '_dnssec_log_ds') as log_ds:
-                provider._apply(plan)
+            provider._apply(plan)
             self.assertEqual([('GET', 'zones/unit.tests')], self._history(mock))
-        log_ds.assert_not_called()
 
     def test_apply_without_dnssec(self):
         provider = self._provider()
@@ -1278,40 +1306,24 @@ class TestEdgeDnsProviderDnssec(TestCase):
                 ['enable'], provider._dnssec_operations(zone, state, True)
             )
 
-    def _apply_logged(self, provider, zone_gets, status=None):
-        # enabling an existing zone, then core's _dnssec_log_ds reads the
-        # state and keys
+    def test_apply_enable_logs_no_ds(self):
+        # core points the operator at octodns-dnssec after an enable, the
+        # provider doesn't look up or log the DS itself
+        provider = self._provider()
         plan = self._plan(['enable'])
         with requests_mock() as mock:
+            mock.get(ZONE_URL, json=ZONE_UNSIGNED)
             mock.put(ZONE_URL, json={})
-            mock.get(ZONE_URL, [{'json': z} for z in zone_gets])
-            mock.post(
-                STATUS_URL,
-                json=status or _status(currentRecords=CURRENT_RECORDS),
-            )
-            mock.get(MATCHING_URL, json={'matchingKeyTags': []})
-            with self.assertLogs(provider.log, 'INFO') as logs:
+            with self.assertLogs(provider.log, 'DEBUG') as logs:
                 provider._apply(plan)
-        return '\n'.join(logs.output)
-
-    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
-    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
-    def test_apply_enable_logs_ds(self):
-        provider = self._provider()
-        # signed, with keys, by the time the DS is logged
-        output = self._apply_logged(
-            provider, [ZONE_UNSIGNED, ZONE_UNSIGNED, ZONE_SIGNED]
-        )
-        self.assertIn(KSK_DS, output)
-
-        # signed, but no keys yet
-        output = self._apply_logged(
-            provider, [ZONE_UNSIGNED, ZONE_UNSIGNED, ZONE_SIGNED], _status()
-        )
-        self.assertIn('DNSSEC keys for unit.tests. are not available', output)
-        self.assertNotIn(KSK_DS, output)
-
-        # not signing yet
-        output = self._apply_logged(provider, [ZONE_UNSIGNED])
-        self.assertIn('not ready to publish', output)
+            self.assertEqual(
+                [
+                    ('GET', 'zones/unit.tests'),
+                    ('GET', 'zones/unit.tests'),
+                    ('PUT', 'zones/unit.tests'),
+                ],
+                self._history(mock),
+            )
+        output = '\n'.join(logs.output)
+        self.assertNotIn(' DS ', output)
         self.assertNotIn(KSK_DS, output)

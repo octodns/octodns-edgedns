@@ -313,6 +313,38 @@ class AkamaiProvider(BaseProvider):
 
         return exists
 
+    def _process_desired_zone(self, desired):
+        for record in desired.records:
+            if record._type == 'TXT' and '' in record.values:
+                # Unconfirmed whether the API accepts empty values, if it does
+                # this can be removed
+                msg = f'empty TXT values not supported for {record.fqdn}'
+                values = [v for v in record.values if v]
+                if values:
+                    self.supports_warn_or_except(msg, 'omitting them')
+                    record = record.copy()
+                    record.values = values
+                    desired.add_record(record, replace=True)
+                else:
+                    self.supports_warn_or_except(msg, 'omitting record')
+                    desired.remove_record(record)
+
+        desired = super()._process_desired_zone(desired)
+
+        # desired.dnssec only exists in octoDNS cores with DNSSEC support
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if dnssec.get('enabled') is True:
+            config = self._zone_get_or_none(desired.name[:-1])
+            if config is not None and self._is_alias(config):
+                # Akamai: "Alias zones are not compatible with DNSSEC."
+                self.supports_warn_or_except(
+                    f'DNSSEC not supported for ALIAS zone {desired.decoded_name}',
+                    'ignoring dnssec config',
+                )
+                desired.dnssec = {}
+
+        return desired
+
     def _apply(self, plan):
         desired = plan.desired
         changes = plan.changes
@@ -362,10 +394,6 @@ class AkamaiProvider(BaseProvider):
         # Clear out the cache if any
         self._zone_records.pop(desired.name, None)
 
-        if self.DNSSEC_OPERATION_ENABLE in operations:
-            # best effort, never raises, the apply has already succeeded
-            self._dnssec_log_ds(desired)
-
     def _apply_dnssec_operation(self, desired, zone_name, operation):
         name = desired.decoded_name
         if operation == self.DNSSEC_OPERATION_ENABLE:
@@ -401,21 +429,6 @@ class AkamaiProvider(BaseProvider):
         if sign_and_serve:
             params['signAndServeAlgorithm'] = self._dnssec_algorithm
         self._dns_client.zone_update(zone_name, params)
-
-    def _process_desired_zone(self, desired, *args, **kwargs):
-        desired = super()._process_desired_zone(desired, *args, **kwargs)
-        # desired.dnssec only exists in octoDNS cores with DNSSEC support
-        dnssec = getattr(desired, 'dnssec', None) or {}
-        if dnssec.get('enabled') is True:
-            config = self._zone_get_or_none(desired.name[:-1])
-            if config is not None and self._is_alias(config):
-                # Akamai: "Alias zones are not compatible with DNSSEC."
-                self.supports_warn_or_except(
-                    f'DNSSEC not supported for ALIAS zone {desired.decoded_name}',
-                    'ignoring dnssec config',
-                )
-                desired.dnssec = {}
-        return desired
 
     def _dnssec_operations(self, zone, state, enabled):
         operations = super()._dnssec_operations(zone, state, enabled)
@@ -615,7 +628,7 @@ class AkamaiProvider(BaseProvider):
             ('currentRecords', 'active'),
             # Akamai doesn't document whether the new KSK of a rotation is
             # in the zone's DNSKEY set yet, unpublished is the safe
-            # assumption, its DS isn't logged for publishing
+            # assumption, its DS isn't offered for publishing
             ('newRecords', 'unpublished'),
         ):
             records = status.get(field) or {}
