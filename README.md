@@ -69,7 +69,8 @@ AkamaiProvider does not support dynamic records.
 
 The provider can turn DNSSEC signing on and off with octoDNS's zone-level
 `dnssec` configuration, using Edge DNS Sign and Serve. This depends on DNSSEC
-support in octoDNS core that hasn't been released yet.
+support in octoDNS core that hasn't been released yet. With an octoDNS release
+without it, the provider works as before and offers no DNSSEC.
 
 ```yaml
 providers:
@@ -92,13 +93,11 @@ zones:
 ```
 
 Enabling sets the zone's `signAndServe` property, and a zone that doesn't
-exist yet is created with it set. Akamai then generates the keys. After
-enabling, the DS records for the parent are logged once the keys are ready.
-Akamai may still be generating them during the sync, and then a message says
-the DS records aren't ready yet; run `octodns-dnssec` later to get them. Add
-the DS at the parent once Akamai's nameservers are the only ones in the zone's
-delegation. octoDNS's `dnssec_keys(zone)` method returns the keys and their DS
-records at any time.
+exist yet is created with it set. Akamai then generates the keys, which may
+take a while. Get the DS records to add at the parent with
+`octodns-dnssec --output-format records`; octoDNS points at it after an
+enable. Add the DS at the parent once Akamai's nameservers are the only ones
+in the zone's delegation.
 
 Akamai doesn't document any way to tell that keys are still being generated,
 and a zone that isn't signed is simply left out of its DNSSEC status. So the
@@ -110,8 +109,8 @@ reports them.
 Akamai only reports the zone's key signing key (KSK). The current KSK is
 reported as `active`. During a KSK rotation, Akamai also reports the new KSK
 that's waiting for its DS at the parent. Akamai doesn't document whether that
-key is in the zone's DNSKEY set yet, so it's reported as `unpublished`, and its
-DS isn't logged. Akamai's own DS records are passed along, and octoDNS checks
+key is in the zone's DNSKEY set yet, so it's reported as `unpublished`, and
+`octodns-dnssec` marks its DS as not for publishing. Akamai's own DS records are passed along, and octoDNS checks
 them against the ones it computes. DS records that can't be parsed are left
 out, and octoDNS computes the DS from the DNSKEY.
 
