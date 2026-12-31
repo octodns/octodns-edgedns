@@ -61,6 +61,8 @@ AkamaiProvider supports A, AAAA, CAA, CNAME, DS, HTTPS, LOC, MX, NAPTR, NS, PTR,
 
 AkamaiProvider doesn't support empty TXT values. By default, planning fails. If `strict_supports` is `false`, the provider logs a warning and omits them. If a record has only empty values, the whole record is omitted, which deletes any existing TXT record with that name.
 
+With octoDNS versions after 1.23.0, this doesn't apply to records that are `ignored`, `excluded`, or not `included` for the provider. They don't cause a warning or an error, and any existing record is left as it is.
+
 #### Dynamic
 
 AkamaiProvider does not support dynamic records.
