@@ -16,6 +16,12 @@ from octodns.record import Record
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.1.0'
 
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
+
 
 class AkamaiClientNotFound(ProviderException):
     def __init__(self, resp):
@@ -189,6 +195,15 @@ class AkamaiProvider(BaseProvider):
         self._contractId = contract_id
         self._gid = gid
 
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
+    def _supports_warn_or_except(self, msg, fallback, record):
+        if _HAS_MANAGED_BY:
+            self.supports_warn_or_except(msg, fallback, record=record)
+        else:
+            self.supports_warn_or_except(msg, fallback)
+
     def zone_records(self, zone):
         """returns records for a zone, looks for it if not present, or
         returns empty [] if can't find a match
@@ -246,13 +261,17 @@ class AkamaiProvider(BaseProvider):
                 msg = f'empty TXT values not supported for {record.fqdn}'
                 values = [v for v in record.values if v]
                 if values:
-                    self.supports_warn_or_except(msg, 'omitting them')
+                    self._supports_warn_or_except(msg, 'omitting them', record)
                     record = record.copy()
                     record.values = values
-                    desired.add_record(record, replace=True)
-                else:
+                    # lenient since the zone already accepted the record
+                    desired.add_record(record, replace=True, lenient=True)
+                elif self._manages(record):
                     self.supports_warn_or_except(msg, 'omitting record')
                     desired.remove_record(record)
+                else:
+                    # removing it would make plan delete a live copy
+                    self.log.debug('%s; not managed by this target', msg)
 
         return super()._process_desired_zone(desired)
 
